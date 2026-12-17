@@ -11,7 +11,12 @@ import logging
 from typing import Sequence
 
 import torch
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from transformers import (
+    AutoModelForSequenceClassification,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizerBase,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -89,8 +94,8 @@ class PredictionResult:
 class ModelArtifacts:
     """Loaded tokenizer, model, and execution device."""
 
-    tokenizer: AutoTokenizer
-    model: AutoModelForSequenceClassification
+    tokenizer: PreTrainedTokenizerBase
+    model: PreTrainedModel
     device: torch.device
 
 
@@ -126,6 +131,10 @@ def load_model_artifacts(
             else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         )
         tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+        if tokenizer is None:
+            raise ModelLoadError(
+                f"Tokenizer '{tokenizer_name}' could not be initialized."
+            )
         model = AutoModelForSequenceClassification.from_pretrained(model_repo_id)
         model.to(resolved_device)
         model.eval()
@@ -188,14 +197,16 @@ def predict_additives(
             padding=True,
             return_tensors="pt",
         )
-        encoded = {key: value.to(artifacts.device) for key, value in encoded.items()}
+        encoded = encoded.to(artifacts.device)
 
         with torch.no_grad():
             outputs = artifacts.model(**encoded)
-            probabilities = torch.sigmoid(outputs.logits).squeeze(0).detach().cpu().tolist()
+            probs_tensor = torch.sigmoid(outputs.logits).squeeze(0).detach().cpu()
 
-        if isinstance(probabilities, float):
-            probabilities = [probabilities]
+        if probs_tensor.ndim == 0:
+            probabilities = [float(probs_tensor.item())]
+        else:
+            probabilities = [float(prob) for prob in probs_tensor.tolist()]
 
         if len(probabilities) != len(categories):
             raise InferenceError(

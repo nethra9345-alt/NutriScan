@@ -1,5 +1,12 @@
-streamlit>=1.36.0
+streamlit>=1.32.0
 torch>=2.1.0
 transformers>=4.40.0
 pandas>=2.0.0
 altair>=5.0.0
+paddlepaddle>=2.6.0
+paddleocr>=2.7.0
+pillow>=10.0.0
+numpy>=1.24.0,<2.0.0
+opencv-python-headless>=4.8.0
+sqlalchemy>=2.0.0
+bcrypt>=4.0.0

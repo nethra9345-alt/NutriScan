@@ -10,14 +10,25 @@ venv/
 ENV/
 env/
 
-# Environment variables and Streamlit secrets
+# Environment variables, local databases, and Streamlit secrets
 .env
 .env.*
 .streamlit/secrets.toml
+*.db
+*.sqlite
+*.sqlite3
 
-# Model / Hugging Face local caches
+# Model / Hugging Face / PaddleOCR local caches & weights
 .cache/
 huggingface_cache/
+.paddleocr/
+.paddlex/
+paddle_models/
+*.pdmodel
+*.pdiparams
+*.safetensors
+*.bin
+*.pt
 
 # Testing and type checking
 .pytest_cache/

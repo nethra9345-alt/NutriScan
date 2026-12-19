@@ -7,8 +7,10 @@ imported, tested, and deployed independently.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import html
 import logging
-from typing import Sequence
+import re
+from typing import Mapping, Sequence
 
 import torch
 from transformers import (
@@ -24,6 +26,26 @@ MODEL_REPO_ID: str = "NethraRathinam/nutriscan-distilbert"
 TOKENIZER_NAME: str = "distilbert-base-uncased"
 MAX_SEQUENCE_LENGTH: int = 256
 DEFAULT_THRESHOLD: float = 0.5
+
+# Validation-tuned per-class decision thresholds (derived strictly from the
+# 405-row stratified validation split to compensate for pos_weight logit shift
+# during BCEWithLogitsLoss training; independent test set was never used to tune).
+CALIBRATED_CATEGORY_THRESHOLDS: dict[str, float] = {
+    "acidity_regulator": 0.70,
+    "anti_caking_agent": 0.85,
+    "antioxidant": 0.55,
+    "colour": 0.65,
+    "emulsifier": 0.50,
+    "flavour_enhancer": 0.85,
+    "gelling_agent": 0.75,
+    "humectant": 0.75,
+    "preservative": 0.55,
+    "raising_agent": 0.80,
+    "stabilizer": 0.55,
+    "sweetener": 0.75,
+    "thickener": 0.65,
+    "firming_agent": 0.70,
+}
 
 # Exact label order matching the fine-tuned model's output logits (indices 0..13).
 ADDITIVE_CATEGORIES: tuple[str, ...] = (
@@ -99,6 +121,14 @@ class ModelArtifacts:
     device: torch.device
 
 
+def clean_ingredient_text(ingredient_text: str) -> str:
+    """Decode HTML entities (e.g., &quot;) and normalize whitespace before tokenization."""
+    if not isinstance(ingredient_text, str):
+        return ""
+    decoded = html.unescape(ingredient_text)
+    return re.sub(r"\s+", " ", decoded).strip()
+
+
 def format_category_name(category_key: str) -> str:
     """Convert a snake_case category key to a human-readable label."""
     return CATEGORY_DISPLAY_NAMES.get(
@@ -164,16 +194,23 @@ def load_model_artifacts(
 def predict_additives(
     ingredient_text: str,
     artifacts: ModelArtifacts,
-    threshold: float = DEFAULT_THRESHOLD,
+    threshold: float | None = DEFAULT_THRESHOLD,
     categories: Sequence[str] = ADDITIVE_CATEGORIES,
+    category_thresholds: Mapping[str, float] | None = None,
+    use_calibrated_thresholds: bool = False,
 ) -> PredictionResult:
     """Predict food additive functional categories for an ingredient text.
 
     Args:
         ingredient_text: Raw ingredient list string from a food label.
         artifacts: Loaded ModelArtifacts instance.
-        threshold: Probability cutoff in [0.0, 1.0] for positive predictions.
+        threshold: Optional uniform probability cutoff in [0.0, 1.0]. When ``None``,
+            uses ``CALIBRATED_CATEGORY_THRESHOLDS`` if ``use_calibrated_thresholds``
+            is True, else ``DEFAULT_THRESHOLD`` (0.50).
         categories: Ordered sequence of category keys matching model logits.
+        category_thresholds: Optional explicit per-category threshold mapping.
+        use_calibrated_thresholds: Whether to apply validation-calibrated per-class
+            thresholds when ``threshold`` and ``category_thresholds`` are omitted.
 
     Returns:
         PredictionResult with scores for all 14 categories and active predictions.
@@ -182,12 +219,37 @@ def predict_additives(
         ValueError: If ingredient_text is empty/whitespace or threshold is invalid.
         InferenceError: If tokenization or model execution fails.
     """
-    cleaned_text = ingredient_text.strip() if isinstance(ingredient_text, str) else ""
+    cleaned_text = clean_ingredient_text(ingredient_text)
     if not cleaned_text:
         raise ValueError("Please enter an ingredient list before running analysis.")
 
-    if not 0.0 <= threshold <= 1.0:
+    if threshold is not None and not 0.0 <= threshold <= 1.0:
         raise ValueError(f"Threshold must be between 0.0 and 1.0, got {threshold}.")
+
+    if category_thresholds is not None:
+        resolved_thresholds = {
+            k: float(category_thresholds.get(k, threshold if threshold is not None else DEFAULT_THRESHOLD))
+            for k in categories
+        }
+        summary_threshold = threshold if threshold is not None else DEFAULT_THRESHOLD
+    elif threshold is not None:
+        resolved_thresholds = {k: float(threshold) for k in categories}
+        summary_threshold = float(threshold)
+    elif use_calibrated_thresholds:
+        resolved_thresholds = {
+            k: float(CALIBRATED_CATEGORY_THRESHOLDS.get(k, DEFAULT_THRESHOLD))
+            for k in categories
+        }
+        summary_threshold = DEFAULT_THRESHOLD
+    else:
+        resolved_thresholds = {k: DEFAULT_THRESHOLD for k in categories}
+        summary_threshold = DEFAULT_THRESHOLD
+
+    for cat_key, thr_val in resolved_thresholds.items():
+        if not 0.0 <= thr_val <= 1.0:
+            raise ValueError(
+                f"Threshold for '{cat_key}' must be between 0.0 and 1.0, got {thr_val}."
+            )
 
     try:
         encoded = artifacts.tokenizer(
@@ -218,7 +280,7 @@ def predict_additives(
                 key=category_key,
                 display_name=format_category_name(category_key),
                 confidence=float(prob),
-                predicted=float(prob) >= threshold,
+                predicted=float(prob) >= resolved_thresholds[category_key],
             )
             for category_key, prob in zip(categories, probabilities)
         )
@@ -233,7 +295,7 @@ def predict_additives(
 
         return PredictionResult(
             input_text=cleaned_text,
-            threshold=threshold,
+            threshold=summary_threshold,
             scores=scores,
             predicted_categories=predicted,
             device=str(artifacts.device),
